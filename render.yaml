@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: crown-property-finder
+    runtime: python
+    plan: starter
+    region: frankfurt
+    buildCommand: "echo 'No packages to install'"
+    startCommand: "python app.py"
+    healthCheckPath: /healthz
+    autoDeploy: true
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 2
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: DATA_DIR
+        value: /var/data
+      - key: YEARS_BACK
+        value: "12"
+      - key: CHECK_HOURS
+        value: "6"
+      - key: CH_API_KEY
+        sync: false
+      - key: LR_API_KEY
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
