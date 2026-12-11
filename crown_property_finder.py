@@ -497,6 +497,15 @@ def addr_key(text: str) -> str:
     return " ".join(t.split()[:2])
 
 
+def addr_key_all(text: str) -> set:
+    """Keys for each comma-separated part, so 'Flat 2, 171 Laburnum Grove' also yields '171 LABURNUM'."""
+    keys = {addr_key(text)}
+    parts = [p for p in (text or "").split(",") if p.strip()]
+    for i in range(len(parts)):
+        keys.add(addr_key(",".join(parts[i:])))
+    return keys
+
+
 def _find_list(obj):
     if isinstance(obj, list):
         return obj
@@ -511,6 +520,26 @@ def _find_list(obj):
     return []
 
 
+def _flat(rec, prefix=""):
+    """Flatten nested dicts so {'address': {'line1': ..}} becomes {'address_line1': ..}."""
+    out = {}
+    if isinstance(rec, dict):
+        for k, v in rec.items():
+            key = f"{prefix}_{k}" if prefix else str(k)
+            if isinstance(v, dict):
+                out.update(_flat(v, key))
+            else:
+                out[key] = v
+    return out
+
+
+def _address_text(rec: dict) -> str:
+    """All address-like text in a record, in a stable order."""
+    parts = [str(v) for k, v in sorted(rec.items()) if isinstance(v, str) and "address" in k.lower()
+             and "town" not in k.lower() and "postcode" not in k.lower()]
+    return ", ".join(parts)
+
+
 def _pick(rec: dict, *needles):
     for k, v in rec.items():
         lk = k.lower().replace("-", "").replace("_", "")
@@ -523,6 +552,7 @@ class EpcRegister:
     def __init__(self, token: str):
         self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": USER_AGENT}
         self.cache: dict[str, list] = {}
+        self.sample_logged = False
 
     def by_postcode(self, postcode: str) -> list[dict]:
         pc = postcode.strip().upper()
@@ -547,7 +577,10 @@ class EpcRegister:
             except urllib.error.URLError as e:
                 log(f"  EPC lookup failed for {pc}: {e.reason}")
                 break
-            records.extend(batch)
+            if batch and not self.sample_logged:
+                self.sample_logged = True
+                log("  EPC sample record (for checking field names): " + json.dumps(batch[0])[:1500])
+            records.extend(_flat(b) for b in batch)
             if len(batch) < 500:
                 break
             page += 1
@@ -560,6 +593,7 @@ class EpcRegister:
 def add_epc_signals(matches: list[dict], epc: "EpcRegister | None", today: dt.date) -> None:
     """Add the latest EPC for each building, and simple signs it may be empty or neglected."""
     looked = 0
+    stats = {"postcodes_with_epcs": 0, "matched": 0}
     for m in matches:
         signals = []
         try:
@@ -573,14 +607,17 @@ def add_epc_signals(matches: list[dict], epc: "EpcRegister | None", today: dt.da
                 log(f"  EPC: checked {looked:,} buildings")
             key = addr_key(m["property_address"])
             best = None
-            for rec in epc.by_postcode(m["postcode"]):
-                line = " ".join(str(_pick(rec, "address", "line", str(i)) or "") for i in (1, 2, 3))
-                if addr_key(line) == key:
+            recs = epc.by_postcode(m["postcode"])
+            stats["postcodes_with_epcs"] += bool(recs)
+            for rec in recs:
+                line = _address_text(rec)
+                if addr_key(line) == key or (key and key in addr_key_all(line)):
                     d = str(_pick(rec, "registration", "date") or _pick(rec, "lodgement", "date") or _pick(rec, "inspection", "date"))[:10]
                     if not best or d > best[0]:
                         band = _pick(rec, "current", "band") or _pick(rec, "energy", "rating") or _pick(rec, "rating")
                         best = (d, str(band))
             if best:
+                stats["matched"] += 1
                 m["epc_date"], m["epc_rating"] = best[0], best[1].upper()[:1]
                 epc_d = parse_date(best[0])
                 if epc_d:
@@ -595,7 +632,8 @@ def add_epc_signals(matches: list[dict], epc: "EpcRegister | None", today: dt.da
             signals.append(f"owner unchanged {years_owned} yrs")
         m["neglect_signals"] = "; ".join(signals)
     if epc:
-        log(f"EPC: checked {looked:,} buildings across {len(epc.cache):,} postcodes")
+        log(f"EPC: checked {looked:,} buildings across {len(epc.cache):,} postcodes; "
+            f"{stats['postcodes_with_epcs']:,} lookups returned certificates; {stats['matched']:,} buildings matched an EPC")
 
 
 # --------------------------------------------------------------------------- #
