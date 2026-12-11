@@ -387,11 +387,25 @@ MATCH_FIELDS = [
 ]
 
 
+GENERIC_WORDS = {
+    "HOUSING", "ASSOCIATION", "PROPERTY", "PROPERTIES", "DEVELOPMENT", "DEVELOPMENTS", "HOMES",
+    "HOME", "ESTATE", "ESTATES", "INVESTMENT", "INVESTMENTS", "GROUP", "HOLDINGS", "HOLDING", "UK",
+    "AND", "OF", "LAND", "LETTINGS", "MANAGEMENT", "SERVICES", "CONSTRUCTION", "BUILDERS", "TRUST",
+}
+
+
 def names_agree(a: str, b: str) -> bool:
-    A, B = set(norm_name(a).split()), set(norm_name(b).split())
+    """True if the Land Registry owner name looks like the dissolved company's name.
+    Generic words such as HOUSING or PROPERTIES are ignored, so 'Paragon Asra Housing
+    Association' does not match 'PA Housing'."""
+    A = set(norm_name(a).split()) - GENERIC_WORDS
+    B = set(norm_name(b).split()) - GENERIC_WORDS
     if not A or not B:
-        return True
+        return norm_name(a) == norm_name(b) or not norm_name(a) or not norm_name(b)
     return len(A & B) / min(len(A), len(B)) >= 0.5
+
+
+COMPANY_CATEGORIES = ("Limited Company or Public Limited Company", "Unlimited Company", "Limited Liability Partnership")
 
 
 def match(ccod_path: Path, by_num: dict[str, tuple], today: dt.date) -> list[dict]:
@@ -407,13 +421,16 @@ def match(ccod_path: Path, by_num: dict[str, tuple], today: dt.date) -> list[dic
         scanned += 1
         if scanned % 500_000 == 0:
             log(f"  scanned {scanned:,} titles, {len(matches):,} matches so far")
-        for name, num, _ in proprietors(row):
+        for idx, (name, num, _) in enumerate(proprietors(row), 1):
             how = ""
             n = norm_number(num)
             if n and n in by_num:
                 # Land Registry numbers sometimes have typos, so check the names agree too.
                 # A difference can also mean the company changed its name before dissolving.
                 how = "company number" if names_agree(name, by_num[n][0]) else "number only, name differs (check!)"
+                cat = row.get(f"Proprietorship Category ({idx})") or ""
+                if cat and not cat.startswith(COMPANY_CATEGORIES):
+                    how = "owner is not a company (check!)"
             elif not n:
                 n = by_name.get(norm_name(name), "")
                 how = "name only (check!)" if n else ""
@@ -421,6 +438,10 @@ def match(ccod_path: Path, by_num: dict[str, tuple], today: dt.date) -> list[dic
                 continue
             c_name, c_ceased, c_sics, c_office = by_num[n]
             dissolved = parse_date(c_ceased)
+            added = parse_date(row.get("Date Proprietor Added"))
+            if how == "company number" and added and dissolved and added > dissolved:
+                # A dissolved company cannot buy land, so the number is probably wrong
+                how = "registered after dissolution (check!)"
             deadline = add_years(dissolved, RESTORATION_YEARS) if dissolved else None
             matches.append({
                 "title_number": row.get("Title Number", ""),
