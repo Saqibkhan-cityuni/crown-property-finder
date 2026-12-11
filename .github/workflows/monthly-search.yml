@@ -1,0 +1,52 @@
+name: Monthly property search
+
+# Runs on the 5th of every month (the Land Registry publishes new data early in the month),
+# and whenever you press "Run workflow" on the Actions tab.
+on:
+  schedule:
+    - cron: "17 6 5 * *"
+  workflow_dispatch:
+    inputs:
+      years_back:
+        description: "How many years of dissolutions to search"
+        default: "12"
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run the search
+        env:
+          CH_API_KEY: ${{ secrets.CH_API_KEY }}
+          LR_API_KEY: ${{ secrets.LR_API_KEY }}
+          YEARS_BACK: ${{ github.event.inputs.years_back || '12' }}
+        run: |
+          if [ -z "$CH_API_KEY" ] || [ -z "$LR_API_KEY" ]; then
+            echo "::error::Add CH_API_KEY and LR_API_KEY under Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+          FROM=$(date -d "-${YEARS_BACK} years" +%Y-%m-%d)
+          python crown_property_finder.py --from "$FROM" --out output
+          rm -f output/*.zip
+          echo "MATCHES=$(($(wc -l < output/matches.csv) - 1))" >> "$GITHUB_ENV"
+
+      - name: Save the results
+        uses: actions/upload-artifact@v4
+        with:
+          name: property-report-${{ github.run_number }}
+          path: |
+            output/report.html
+            output/matches.csv
+          retention-days: 90
+
+      - name: Summary
+        run: |
+          echo "### ${MATCHES} properties still owned by dissolved companies" >> "$GITHUB_STEP_SUMMARY"
+          echo "Download **property-report-${{ github.run_number }}** below, unzip it and open report.html." >> "$GITHUB_STEP_SUMMARY"
