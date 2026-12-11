@@ -26,6 +26,7 @@ jobs:
         env:
           CH_API_KEY: ${{ secrets.CH_API_KEY }}
           LR_API_KEY: ${{ secrets.LR_API_KEY }}
+          EPC_API_KEY: ${{ secrets.EPC_API_KEY }}
           YEARS_BACK: ${{ github.event.inputs.years_back || '12' }}
         run: |
           if [ -z "$CH_API_KEY" ] || [ -z "$LR_API_KEY" ]; then

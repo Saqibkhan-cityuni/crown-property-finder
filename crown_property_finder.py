@@ -384,6 +384,7 @@ MATCH_FIELDS = [
     "company_number", "company_name", "match_type", "date_dissolved",
     "restoration_deadline", "days_until_restoration_deadline", "crown_body",
     "sic_codes", "registered_office", "companies_house_link",
+    "epc_rating", "epc_date", "epc_years_old", "neglect_signals",
 ]
 
 
@@ -469,6 +470,134 @@ def match(ccod_path: Path, by_num: dict[str, tuple], today: dt.date) -> list[dic
     return matches
 
 
+
+# --------------------------------------------------------------------------- #
+# Step 4 (optional): EPC check for signs a building is empty or neglected
+# --------------------------------------------------------------------------- #
+EPC_BASE = "https://api.get-energy-performance-data.communities.gov.uk/api"
+NOT_A_BUILDING = re.compile(r"^(land|plot|strip|part of|a strip|parcel)|\bgarages?\b|parking|\bland\b", re.I)
+
+
+def addr_key(text: str) -> str:
+    """Flat and house numbers plus the first street word, for loose address matching.
+    'Flat 2, 171 Laburnum Grove' -> '2 171 LABURNUM'; '167 Laburnum Grove' -> '167 LABURNUM'."""
+    t = re.sub(r"\(.*?\)", " ", text or "").upper()
+    t = re.sub(r"[^A-Z0-9 ]", " ", t)
+    nums, street = [], ""
+    for w in t.split():
+        if w in ("FLAT", "APARTMENT", "UNIT", "AND", "TO"):
+            continue
+        if re.fullmatch(r"\d+[A-Z]?", w):
+            nums.append(w)
+        elif nums:
+            street = w
+            break
+    if nums and street:
+        return " ".join(nums + [street])
+    return " ".join(t.split()[:2])
+
+
+def _find_list(obj):
+    if isinstance(obj, list):
+        return obj
+    if isinstance(obj, dict):
+        for k in ("data", "results", "rows", "certificates", "items"):
+            if isinstance(obj.get(k), list):
+                return obj[k]
+        for v in obj.values():
+            found = _find_list(v)
+            if found:
+                return found
+    return []
+
+
+def _pick(rec: dict, *needles):
+    for k, v in rec.items():
+        lk = k.lower().replace("-", "").replace("_", "")
+        if all(n in lk for n in needles) and v not in (None, ""):
+            return v
+    return ""
+
+
+class EpcRegister:
+    def __init__(self, token: str):
+        self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": USER_AGENT}
+        self.cache: dict[str, list] = {}
+
+    def by_postcode(self, postcode: str) -> list[dict]:
+        pc = postcode.strip().upper()
+        if pc in self.cache:
+            return self.cache[pc]
+        records, page = [], 1
+        while page <= 20:
+            url = f"{EPC_BASE}/domestic/search?{urllib.parse.urlencode({'postcode': pc, 'page': page, 'pageSize': 500})}"
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=self.headers), timeout=60) as r:
+                    batch = _find_list(json.loads(r.read() or b"[]"))
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    break
+                if e.code in (401, 403):
+                    sys.exit("The EPC register rejected the token. Check EPC_API_KEY.")
+                if e.code == 429:
+                    time.sleep(30)
+                    continue
+                log(f"  EPC lookup failed for {pc}: HTTP {e.code}")
+                break
+            except urllib.error.URLError as e:
+                log(f"  EPC lookup failed for {pc}: {e.reason}")
+                break
+            records.extend(batch)
+            if len(batch) < 500:
+                break
+            page += 1
+            time.sleep(0.2)
+        time.sleep(0.2)
+        self.cache[pc] = records
+        return records
+
+
+def add_epc_signals(matches: list[dict], epc: "EpcRegister | None", today: dt.date) -> None:
+    """Add the latest EPC for each building, and simple signs it may be empty or neglected."""
+    looked = 0
+    for m in matches:
+        signals = []
+        try:
+            years_owned = today.year - int((m.get("date_proprietor_added") or "")[-4:])
+        except ValueError:
+            years_owned = None
+        building = not NOT_A_BUILDING.search(m["property_address"])
+        if building and epc and m.get("postcode"):
+            looked += 1
+            if looked % 500 == 0:
+                log(f"  EPC: checked {looked:,} buildings")
+            key = addr_key(m["property_address"])
+            best = None
+            for rec in epc.by_postcode(m["postcode"]):
+                line = " ".join(str(_pick(rec, "address", "line", str(i)) or "") for i in (1, 2, 3))
+                if addr_key(line) == key:
+                    d = str(_pick(rec, "registration", "date") or _pick(rec, "lodgement", "date") or _pick(rec, "inspection", "date"))[:10]
+                    if not best or d > best[0]:
+                        band = _pick(rec, "current", "band") or _pick(rec, "energy", "rating") or _pick(rec, "rating")
+                        best = (d, str(band))
+            if best:
+                m["epc_date"], m["epc_rating"] = best[0], best[1].upper()[:1]
+                epc_d = parse_date(best[0])
+                if epc_d:
+                    m["epc_years_old"] = round((today - epc_d).days / 365.25, 1)
+                    if m["epc_years_old"] >= 10:
+                        signals.append("EPC over 10 years old")
+                if m["epc_rating"] in ("F", "G"):
+                    signals.append(f"poor EPC ({m['epc_rating']})")
+            else:
+                signals.append("no EPC found")
+        if building and years_owned is not None and years_owned >= 10:
+            signals.append(f"owner unchanged {years_owned} yrs")
+        m["neglect_signals"] = "; ".join(signals)
+    if epc:
+        log(f"EPC: checked {looked:,} buildings across {len(epc.cache):,} postcodes")
+
+
 # --------------------------------------------------------------------------- #
 # Output
 # --------------------------------------------------------------------------- #
@@ -529,11 +658,12 @@ a{color:var(--accent)}
 <select id="body"><option value="">Any Crown body</option></select>
 <select id="window"><option value="">Any restoration window</option><option value="open">Still restorable (under 6 years)</option><option value="closed">Past 6 years</option></select>
 <label><input type="checkbox" id="numOnly" checked> Number matches only</label>
+<label><input type="checkbox" id="neglect"> Signs of neglect only</label>
 </div>
 <div class="wrap"><table><thead><tr>
 <th data-k="property_address">Property</th><th data-k="tenure">Tenure</th><th data-k="title_number">Title</th>
 <th data-k="company_name">Owner (dissolved)</th><th data-k="date_dissolved">Dissolved</th>
-<th data-k="days_until_restoration_deadline">Restoration window</th><th data-k="price_paid">Price paid</th><th data-k="crown_body">Deal with</th>
+<th data-k="days_until_restoration_deadline">Restoration window</th><th data-k="price_paid">Price paid</th><th data-k="epc_rating">EPC</th><th data-k="neglect_signals">Signs of neglect</th><th data-k="crown_body">Deal with</th>
 </tr></thead><tbody id="rows"></tbody></table></div>
 <p class="note">A match means the Land Registry still shows a dissolved company as owner. Before making an offer: buy the official title register (about £7) to check mortgages and charges, confirm with the Bona Vacantia Division that the property has passed to the Crown, and have a solicitor check that no one is applying to restore the company. Within six years of dissolution a company can usually be restored, which can undo a sale to you.</p>
 <script>
@@ -547,7 +677,7 @@ function win(r){const d=r.days_until_restoration_deadline;if(d===""||d==null)ret
  const y=(d/365).toFixed(1);return'<span class="pill '+(d<365?"soon":"past")+'" title="The company could still be restored until '+r.restoration_deadline+'">restorable for '+y+' yrs</span>'}
 function render(){const q=$("#q").value.toLowerCase(),t=$("#tenure").value,b=$("#body").value,w=$("#window").value,n=$("#numOnly").checked;
  let r=D.filter(x=>(!q||(x.property_address+" "+x.postcode+" "+x.company_name+" "+x.title_number).toLowerCase().includes(q))
-  &&(!t||x.tenure===t)&&(!b||x.crown_body===b)&&(!n||x.match_type==="company number")
+  &&(!t||x.tenure===t)&&(!b||x.crown_body===b)&&(!n||x.match_type==="company number")&&(!$("#neglect").checked||x.neglect_signals)
   &&(!w||(w==="open"?x.days_until_restoration_deadline>=0:x.days_until_restoration_deadline<0)));
  r.sort((a,c)=>{let A=a[sortK],C=c[sortK];const nA=parseFloat(A),nC=parseFloat(C);if(!isNaN(nA)&&!isNaN(nC)){A=nA;C=nC}return(A>C?1:A<C?-1:0)*dir});
  $("#nShown").textContent=r.length.toLocaleString();
@@ -558,9 +688,11 @@ function render(){const q=$("#q").value.toLowerCase(),t=$("#tenure").value,b=$("
  <td><a href="${esc(x.companies_house_link)}" target="_blank" rel="noopener">${esc(x.company_name)}</a><br><span class="muted">${esc(x.company_number)}${x.match_type!=="company number"?" · "+esc(x.match_type):""}</span></td>
  <td>${esc(x.date_dissolved)}</td><td>${win(x)}</td>
  <td>${x.price_paid?"£"+Number(x.price_paid).toLocaleString():'<span class="muted">—</span>'}</td>
+ <td>${x.epc_rating?esc(x.epc_rating)+'<br><span class="muted">'+esc(x.epc_date)+'</span>':'<span class="muted">—</span>'}</td>
+ <td>${x.neglect_signals?'<span class="pill soon">'+esc(x.neglect_signals).replace(/; /g,'</span> <span class="pill soon">')+'</span>':''}</td>
  <td>${esc(x.crown_body)}</td></tr>`).join("");}
 document.querySelectorAll("th").forEach(th=>th.onclick=()=>{const k=th.dataset.k;dir=sortK===k?-dir:1;sortK=k;render()});
-["#q","#tenure","#body","#window","#numOnly"].forEach(s=>$(s).addEventListener("input",render));render();
+["#q","#tenure","#body","#window","#numOnly","#neglect"].forEach(s=>$(s).addEventListener("input",render));render();
 </script></body></html>"""
 
 
@@ -656,6 +788,10 @@ def main() -> None:
     p.add_argument("--companies-file", help="Reuse a dissolved_companies.csv from an earlier run instead of calling Companies House.")
     p.add_argument("--out", default="output", help="Folder for results. Default: ./output")
     p.add_argument("--demo", action="store_true", help="Run on made-up sample data, no keys needed.")
+    p.add_argument("--epc-key", default=os.environ.get("EPC_API_KEY"),
+                   help="EPC register bearer token (or set EPC_API_KEY). Adds EPC ratings and signs a building may be empty.")
+    p.add_argument("--epc-all", action="store_true",
+                   help="Check EPCs for every match. By default only number matches whose restoration window has closed are checked.")
     a = p.parse_args()
 
     out = Path(a.out)
@@ -703,6 +839,16 @@ def main() -> None:
     log(f"Step 3: matching {len(companies):,} dissolved companies against {ccod_path.name}")
     matches = match(ccod_path, companies, today)
     matches.sort(key=lambda m: (m["days_until_restoration_deadline"] == "", m["days_until_restoration_deadline"] or 0))
+    if a.epc_key and not a.demo:
+        log("Step 4: checking the EPC register for signs buildings are empty or neglected")
+        targets = matches if a.epc_all else [
+            m for m in matches if m["match_type"] == "company number"
+            and m["days_until_restoration_deadline"] != "" and m["days_until_restoration_deadline"] < 0]
+        add_epc_signals(targets, EpcRegister(a.epc_key), today)
+        for m in matches:
+            m.setdefault("neglect_signals", "")
+    else:
+        add_epc_signals(matches, None, today)
     save_matches(matches, out / "matches.csv")
     write_report(matches, len(companies), out / "report.html", settings)
     log(f"Done: {len(matches):,} titles still owned by dissolved companies")

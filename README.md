@@ -69,3 +69,17 @@ Scotland and Northern Ireland are not covered, because the Land Registry file is
 | `CH_API_KEY` | Companies House REST API key |
 | `LR_API_KEY` | HM Land Registry API key |
 | `APP_PASSWORD` | Password for the web page (any user name works) |
+
+## Optional: spot empty or neglected buildings (EPC check)
+
+With an EPC key, the tool looks up each building on the government's Energy Performance Certificate register and adds:
+
+- **EPC rating and date** of the latest certificate
+- **Signs of neglect:** no EPC found, an EPC over 10 years old, a poor rating (F or G), or the same owner for 10+ years
+
+These are clues, not proof. A family who has lived somewhere for decades may have no EPC. The report has a "Signs of neglect only" filter. By default only the safer leads (exact number match, restoration window closed) are checked; add `--epc-all` to check everything.
+
+To get a key: go to https://get-energy-performance-data.communities.gov.uk, sign in with GOV.UK One Login, and copy your bearer token from "My account". Then either:
+
+- set `EPC_API_KEY` before running locally, or
+- add it as a GitHub Actions secret called `EPC_API_KEY` so the monthly run uses it.
