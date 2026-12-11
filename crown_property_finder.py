@@ -387,6 +387,13 @@ MATCH_FIELDS = [
 ]
 
 
+def names_agree(a: str, b: str) -> bool:
+    A, B = set(norm_name(a).split()), set(norm_name(b).split())
+    if not A or not B:
+        return True
+    return len(A & B) / min(len(A), len(B)) >= 0.5
+
+
 def match(ccod_path: Path, by_num: dict[str, tuple], today: dt.date) -> list[dict]:
     by_name: dict[str, str] = {}
     for num, c in by_num.items():
@@ -404,7 +411,9 @@ def match(ccod_path: Path, by_num: dict[str, tuple], today: dt.date) -> list[dic
             how = ""
             n = norm_number(num)
             if n and n in by_num:
-                how = "company number"
+                # Land Registry numbers sometimes have typos, so check the names agree too.
+                # A difference can also mean the company changed its name before dissolving.
+                how = "company number" if names_agree(name, by_num[n][0]) else "number only, name differs (check!)"
             elif not n:
                 n = by_name.get(norm_name(name), "")
                 how = "name only (check!)" if n else ""
