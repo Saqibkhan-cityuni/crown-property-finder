@@ -83,3 +83,20 @@ To get a key: go to https://get-energy-performance-data.communities.gov.uk, sign
 
 - set `EPC_API_KEY` before running locally, or
 - add it as a GitHub Actions secret called `EPC_API_KEY` so the monthly run uses it.
+
+
+## Free trap checks (step 5)
+
+After matching, the tool runs free checks on every lead whose company was dissolved more than six years ago,
+and gives each one a verdict in the report's **Free checks** column:
+
+- **Likely trap**: the house has a leasehold sale on record (someone else owns the house, the company only had the
+  ground rent); flats in the building were sold on long leases; the owner is a flat-management or freehold company;
+  the company held many houses (usually ground-rent freeholds); new-build homes were sold at the postcode, or on a
+  street named like the company, after it bought the land (it probably already built there).
+- **Check first**: developer's leftover land, unpaid charges (mortgages) at Companies House, or the address sold
+  again after the company bought it.
+- **Passed free checks**: none of the above. Still check the free title summary and buy the £7 register before offering.
+
+The report hides likely traps by default. The checks use HM Land Registry Price Paid Data (downloaded during the run)
+and the Companies House charges register.

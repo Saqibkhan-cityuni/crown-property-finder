@@ -385,6 +385,7 @@ MATCH_FIELDS = [
     "restoration_deadline", "days_until_restoration_deadline", "crown_body",
     "sic_codes", "registered_office", "companies_house_link",
     "epc_rating", "epc_date", "epc_years_old", "neglect_signals",
+    "check_verdict", "check_notes", "unpaid_charges",
 ]
 
 
@@ -637,11 +638,155 @@ def add_epc_signals(matches: list[dict], epc: "EpcRegister | None", today: dt.da
 
 
 # --------------------------------------------------------------------------- #
+# Step 5: free "trap" checks, learned from leads that turned out to be dead ends
+# --------------------------------------------------------------------------- #
+# Each check adds a plain-English reason. RED means "almost certainly not worth it",
+# AMBER means "check this before spending money".
+PPD_URL = "http://prod.publishing.service.gov.uk.s3.amazonaws.com/pp-{year}.csv"
+PPD_FIRST_YEAR = 1995
+MGMT_NAME = re.compile(
+    r"MANAGEMENT (COMPANY|CO\b)|\bFREEHOLDS?\b|\bRESIDENTS?\b|\bRTM\b|\bLESSEES\b|^\s*\d.*MANAGEMENT"
+    r"|\b(ROAD|STREET|COURT|HOUSE|LANE|AVENUE|CLOSE|PLACE|MEWS|GARDENS|TERRACE|DRIVE|SQUARE|LODGE|VIEW)\b.*\bMANAGEMENT\b",
+    re.I)
+LEFTOVER_WORDS = re.compile(r"^\s*(land|strip|part of|plot|parcel|garages?|forecourt|roadway|access|verge)|\bgarages\b|forecourt|roadway|\baccess\b", re.I)
+DEVELOPER_SICS = {"41100", "41201", "41202", "68100"}
+NOT_A_HOUSE = re.compile(r"\bflat\b|apartment|maisonette|\bland\b|garage|parking|\bunit\b|\bshop\b|office", re.I)
+
+
+def outward(pc: str) -> str:
+    return (pc or "").upper().strip().split(" ")[0]
+
+
+def house_key(addr: str) -> tuple[str, str]:
+    """('7', 'WILFRED') from '7 Wilfred Street, Accrington'."""
+    t = re.sub(r"\(.*?\)", " ", addr or "").upper()
+    m = re.match(r"\s*(\d+[A-Z]?)\s+([A-Z']+)", t)
+    return (m.group(1), m.group(2)) if m else ("", "")
+
+
+def distinctive_words(name: str) -> set[str]:
+    stop = GENERIC_WORDS | {"LIMITED", "LTD", "PLC", "LLP", "THE", "CO", "COMPANY"}
+    return {w for w in norm_name(name).split() if len(w) > 2 and w not in stop and not w.isdigit()}
+
+
+def read_ppd(targets: list[dict], ppd_file: str | None, first_year: int) -> dict:
+    """Stream the Land Registry Price Paid Data and keep only rows for the postcodes we care about.
+    Returns {"by_pc": {postcode: [rows]}, "newbuild_by_out": {outward: [rows with new build]}}."""
+    pcs = {m["postcode"].upper().strip() for m in targets if m.get("postcode")}
+    outs = {outward(p) for p in pcs}
+    by_pc: dict[str, list] = {}
+    nb_out: dict[str, list] = {}
+
+    def take(line_iter):
+        for row in csv.reader(line_iter):
+            if len(row) < 14:
+                continue
+            pc = row[3].upper().strip()
+            rec = {"price": row[1], "date": row[2][:10], "postcode": pc, "type": row[4], "new": row[5],
+                   "tenure": row[6], "paon": row[7].upper(), "saon": row[8].upper(), "street": row[9].upper()}
+            if pc in pcs:
+                by_pc.setdefault(pc, []).append(rec)
+            if rec["new"] == "Y" and outward(pc) in outs:
+                nb_out.setdefault(outward(pc), []).append(rec)
+
+    if ppd_file:
+        with open(ppd_file, encoding="utf-8", errors="replace", newline="") as f:
+            take(f)
+    else:
+        for year in range(first_year, dt.date.today().year + 1):
+            url = PPD_URL.format(year=year)
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=600) as r:
+                    take(io.TextIOWrapper(r, encoding="utf-8", errors="replace", newline=""))
+                log(f"  Price Paid {year}: done")
+            except Exception as e:  # a missing year should not stop the run
+                log(f"  Price Paid {year}: skipped ({e})")
+    log(f"Price Paid: kept sales for {len(by_pc):,} postcodes and new builds in {len(nb_out):,} postcode districts")
+    return {"by_pc": by_pc, "newbuild_by_out": nb_out}
+
+
+def company_charges(ch: "CompaniesHouse", numbers: set[str]) -> dict[str, int]:
+    """Number of outstanding charges (mortgages) for each company."""
+    out = {}
+    for i, n in enumerate(sorted(numbers), 1):
+        d = ch._get(f"/company/{n}/charges", {"items_per_page": 100}) or {}
+        out[n] = sum(1 for it in d.get("items") or [] if it.get("status") == "outstanding")
+        if i % 200 == 0:
+            log(f"  charges: checked {i:,} of {len(numbers):,} companies")
+    return out
+
+
+def add_trap_checks(matches: list[dict], all_matches: list[dict], ppd: dict | None, charges: dict | None) -> None:
+    titles_per_company: dict[str, int] = {}
+    for m in all_matches:
+        titles_per_company[m["company_number"]] = titles_per_company.get(m["company_number"], 0) + 1
+    for m in matches:
+        red, amber = [], []
+        addr, name = m["property_address"], m["company_name"]
+        added = parse_date(m.get("date_proprietor_added"))
+        sics = set((m.get("sic_codes") or "").replace(",", ";").split(";"))
+        n_titles = titles_per_company.get(m["company_number"], 1)
+        is_house = not NOT_A_HOUSE.search(addr) and bool(house_key(addr)[0])
+
+        # 1. Owner is a flat-management or freehold company: the homes belong to leaseholders
+        if MGMT_NAME.search(name):
+            red.append("owner looks like a freehold/management company: flats probably owned by leaseholders")
+        # 2. A company holding many houses usually owns only the ground rents
+        if n_titles >= 5 and is_house:
+            red.append(f"company held {n_titles} titles: often just ground-rent freeholds of leasehold houses")
+        elif n_titles >= 5:
+            amber.append(f"company held {n_titles} titles: may be estate leftovers")
+        # 3. Leftover land from a development
+        if LEFTOVER_WORDS.search(addr) and sics & DEVELOPER_SICS:
+            amber.append("developer's land: check homes weren't already built and sold off")
+        # 4. Unpaid mortgages
+        if charges is not None and charges.get(m["company_number"]):
+            amber.append(f"{charges[m['company_number']]} unpaid charge(s) at Companies House: a lender may have a claim")
+        # 5. Price Paid Data checks
+        if ppd is not None and m.get("postcode"):
+            pc = m["postcode"].upper().strip()
+            sales = ppd["by_pc"].get(pc, [])
+            num, street = house_key(addr)
+            if num and street:
+                here = [s for s in sales if s["paon"] == num and s["street"].startswith(street) and not s["saon"]]
+                lease = [s for s in here if s["tenure"] == "L"]
+                if lease:
+                    red.append(f"leasehold sale recorded here ({lease[-1]['date'][:4]}, £{int(lease[-1]['price']):,}): someone else probably owns the house")
+                flats = [s for s in sales if s["paon"] == num and s["street"].startswith(street)
+                         and s["saon"] and s["tenure"] == "L"]
+                if flats:
+                    red.append(f"{len({s['saon'] for s in flats})} flat(s) in this building sold on long leases: "
+                               "the company probably only owned the freehold (ground rent)")
+                later = [s for s in here if added and s["date"] > added.isoformat()]
+                if later and not lease:
+                    amber.append(f"this address sold again in {later[-1]['date'][:4]}: check the company still owns it")
+            if added:
+                nb_here = [s for s in sales if s["new"] == "Y" and s["date"] > added.isoformat()]
+                if nb_here and not is_house:
+                    red.append(f"{len(nb_here)} new-build home(s) sold at this postcode since the company bought it: probably already built")
+                words = distinctive_words(name)
+                if words:
+                    nb_named = [s for s in ppd["newbuild_by_out"].get(outward(pc), [])
+                                if s["date"] > added.isoformat() and words & set(s["street"].split())]
+                    if nb_named:
+                        red.append(f"new-build homes sold on '{nb_named[0]['street'].title()}' nearby, named like the company: it probably built there")
+        if red:
+            verdict = "Likely trap"
+        elif amber:
+            verdict = "Check first"
+        else:
+            verdict = "Passed free checks" if ppd is not None else "Not fully checked"
+        m["check_verdict"] = verdict
+        m["check_notes"] = "; ".join(red + amber)
+        m["unpaid_charges"] = "" if charges is None else charges.get(m["company_number"], 0)
+
+
+# --------------------------------------------------------------------------- #
 # Output
 # --------------------------------------------------------------------------- #
 def save_matches(matches: list[dict], path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=MATCH_FIELDS)
+        w = csv.DictWriter(f, fieldnames=MATCH_FIELDS, extrasaction="ignore")
         w.writeheader()
         w.writerows(matches)
 
@@ -677,7 +822,7 @@ td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 tr:hover td{background:#fafaf7}
 a{color:var(--accent)}
 .pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;white-space:nowrap}
-.ok{background:#e3efe9;color:var(--accent)}.soon{background:#f8ead9;color:var(--warn)}.past{background:#f6dddd;color:var(--bad)}
+.ok{background:#e3efe9;color:var(--accent)}.trap{background:#f6dddd;color:var(--bad)}.soon{background:#f8ead9;color:var(--warn)}.past{background:#f6dddd;color:var(--bad)}
 .note{max-width:900px;margin:0 32px 40px;font-size:14px;color:var(--muted)}
 .muted{color:var(--muted)}
 </style></head><body>
@@ -697,12 +842,14 @@ a{color:var(--accent)}
 <select id="window"><option value="">Any restoration window</option><option value="open">Still restorable (under 6 years)</option><option value="closed">Past 6 years</option></select>
 <label><input type="checkbox" id="numOnly" checked> Number matches only</label>
 <label><input type="checkbox" id="neglect"> Signs of neglect only</label>
+<select id="verdict"><option value="notrap">Hide likely traps</option><option value="pass">Passed free checks only</option><option value="">Show everything</option></select>
 </div>
 <div class="wrap"><table><thead><tr>
 <th data-k="property_address">Property</th><th data-k="tenure">Tenure</th><th data-k="title_number">Title</th>
 <th data-k="company_name">Owner (dissolved)</th><th data-k="date_dissolved">Dissolved</th>
-<th data-k="days_until_restoration_deadline">Restoration window</th><th data-k="price_paid">Price paid</th><th data-k="epc_rating">EPC</th><th data-k="neglect_signals">Signs of neglect</th><th data-k="crown_body">Deal with</th>
+<th data-k="days_until_restoration_deadline">Restoration window</th><th data-k="price_paid">Price paid</th><th data-k="epc_rating">EPC</th><th data-k="neglect_signals">Signs of neglect</th><th data-k="check_verdict">Free checks</th><th data-k="crown_body">Deal with</th>
 </tr></thead><tbody id="rows"></tbody></table></div>
+<p class="note"><b>Free checks</b> flag the traps found so far: houses that are really leasehold (someone else owns the house and the company only had the ground rent), owners that are flat-management companies, developers' leftover land where homes were already built and sold, titles that were sold off later, and unpaid mortgages. "Passed free checks" is not a guarantee. Still check the free title summary and, before offering, the £7 register.</p>
 <p class="note">A match means the Land Registry still shows a dissolved company as owner. Before making an offer: buy the official title register (about £7) to check mortgages and charges, confirm with the Bona Vacantia Division that the property has passed to the Crown, and have a solicitor check that no one is applying to restore the company. Within six years of dissolution a company can usually be restored, which can undo a sale to you.</p>
 <script>
 const D=__DATA__;
@@ -716,6 +863,7 @@ function win(r){const d=r.days_until_restoration_deadline;if(d===""||d==null)ret
 function render(){const q=$("#q").value.toLowerCase(),t=$("#tenure").value,b=$("#body").value,w=$("#window").value,n=$("#numOnly").checked;
  let r=D.filter(x=>(!q||(x.property_address+" "+x.postcode+" "+x.company_name+" "+x.title_number).toLowerCase().includes(q))
   &&(!t||x.tenure===t)&&(!b||x.crown_body===b)&&(!n||x.match_type==="company number")&&(!$("#neglect").checked||x.neglect_signals)
+  &&(($("#verdict").value==="")||($("#verdict").value==="notrap"?x.check_verdict!=="Likely trap":x.check_verdict==="Passed free checks"))
   &&(!w||(w==="open"?x.days_until_restoration_deadline>=0:x.days_until_restoration_deadline<0)));
  r.sort((a,c)=>{let A=a[sortK],C=c[sortK];const nA=parseFloat(A),nC=parseFloat(C);if(!isNaN(nA)&&!isNaN(nC)){A=nA;C=nC}return(A>C?1:A<C?-1:0)*dir});
  $("#nShown").textContent=r.length.toLocaleString();
@@ -728,9 +876,10 @@ function render(){const q=$("#q").value.toLowerCase(),t=$("#tenure").value,b=$("
  <td>${x.price_paid?"£"+Number(x.price_paid).toLocaleString():'<span class="muted">—</span>'}</td>
  <td>${x.epc_rating?esc(x.epc_rating)+'<br><span class="muted">'+esc(x.epc_date)+'</span>':'<span class="muted">—</span>'}</td>
  <td>${x.neglect_signals?'<span class="pill soon">'+esc(x.neglect_signals).replace(/; /g,'</span> <span class="pill soon">')+'</span>':''}</td>
+ <td>${x.check_verdict?'<span class="pill '+(x.check_verdict==="Likely trap"?"trap":x.check_verdict==="Check first"?"soon":"ok")+'">'+esc(x.check_verdict)+'</span>'+(x.check_notes?'<br><span class="muted">'+esc(x.check_notes).replace(/; /g,'<br>')+'</span>':''):'<span class="muted">—</span>'}</td>
  <td>${esc(x.crown_body)}</td></tr>`).join("");}
 document.querySelectorAll("th").forEach(th=>th.onclick=()=>{const k=th.dataset.k;dir=sortK===k?-dir:1;sortK=k;render()});
-["#q","#tenure","#body","#window","#numOnly","#neglect"].forEach(s=>$(s).addEventListener("input",render));render();
+["#q","#tenure","#body","#window","#numOnly","#neglect","#verdict"].forEach(s=>$(s).addEventListener("input",render));render();
 </script></body></html>"""
 
 
@@ -830,6 +979,9 @@ def main() -> None:
                    help="EPC register bearer token (or set EPC_API_KEY). Adds EPC ratings and signs a building may be empty.")
     p.add_argument("--epc-all", action="store_true",
                    help="Check EPCs for every match. By default only number matches whose restoration window has closed are checked.")
+    p.add_argument("--ppd-file", help="Use a Price Paid Data CSV you already have instead of downloading it.")
+    p.add_argument("--ppd-from", type=int, default=PPD_FIRST_YEAR, help="First year of Price Paid Data to download.")
+    p.add_argument("--no-checks", action="store_true", help="Skip the trap checks (Price Paid Data and charges).")
     a = p.parse_args()
 
     out = Path(a.out)
@@ -887,6 +1039,24 @@ def main() -> None:
             m.setdefault("neglect_signals", "")
     else:
         add_epc_signals(matches, None, today)
+
+    # ---- Step 5: trap checks on the leads that matter (number matches, restoration window closed)
+    leads = [m for m in matches if m["match_type"] == "company number"
+             and m["days_until_restoration_deadline"] != "" and m["days_until_restoration_deadline"] < 0]
+    ppd = charges = None
+    if not a.no_checks and not a.demo:
+        log(f"Step 5: trap checks on {len(leads):,} leads (Price Paid Data and unpaid charges)")
+        ppd = read_ppd(leads, a.ppd_file, a.ppd_from)
+        if a.ch_key:
+            charges = company_charges(CompaniesHouse(a.ch_key), {m["company_number"] for m in leads})
+    add_trap_checks(leads, matches, ppd, charges)
+    for m in matches:
+        m.setdefault("check_verdict", "")
+        m.setdefault("check_notes", "")
+        m.setdefault("unpaid_charges", "")
+    if ppd is not None:
+        from collections import Counter
+        log("Checks: " + ", ".join(f"{k}: {v:,}" for k, v in Counter(m["check_verdict"] for m in leads).items()))
     save_matches(matches, out / "matches.csv")
     write_report(matches, len(companies), out / "report.html", settings)
     log(f"Done: {len(matches):,} titles still owned by dissolved companies")
